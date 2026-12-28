@@ -2,7 +2,7 @@
 
 Two TradingView Pine Script v6 indicators built for price-action trading on crypto and US-stock perpetuals. Maintained by cash99696.
 
-[中文版 README](README.zh-CN.md)
+English · [中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [Polski](README.pl.md)
 ## 1. Truth System V5.1 (`truth-system-v5.1.pine`)
 
 Main-chart overlay fusing three frameworks:
