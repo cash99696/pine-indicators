@@ -1,7 +1,7 @@
 # Pine 指标 — 真理系统与 HA 极值大底雷达
 
 两套 TradingView Pine Script v6 指标，为加密与美股永续合约的价格行为交易而作。维护者：cash99696。
-[English README](README.md)
+[English](README.md) · 中文 · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [Polski](README.pl.md)
 
 ## 1. 真理系统 V5.1（`truth-system-v5.1.pine`）
 
