@@ -21,6 +21,8 @@ Streamlined, deeply optimized main-chart overlay fusing three frameworks. V5.1 (
 
 Extras: display MAs (EMA 24/360, MA 16/200) decoupled from the internal structure baseline (EMA 24/120/200) with short-history fallback for 1W/1D symbols; Squeeze and order-block strength measured against a long ATR(50) baseline; ★A+ setup grading; anti-climax guard that flags chasing beyond 1.8 ATR from the fast line; label priority, de-overlap and cooldown controls to keep the chart clean.
 
+📖 **New here? Read the [Truth System V5.5 User Guide](docs/truth-system-v5.5-guide.md)** — what every label means, what triggers it, how to judge it, and how to use it without chasing.
+
 ## 2. HA Extreme Radar v1.4 (`ha-extreme-radar-v1.4.pine`)
 
 Sub-chart extreme-value oscillator for spotting washed-out bottoms:
