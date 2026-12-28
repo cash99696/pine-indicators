@@ -3,17 +3,23 @@
 Two TradingView Pine Script v6 indicators built for price-action trading on crypto and US-stock perpetuals. Maintained by cash99696.
 
 English · [中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [Polski](README.pl.md)
-## 1. Truth System V5.1 (`truth-system-v5.1.pine`)
 
-Main-chart overlay fusing three frameworks:
+## 🤝 Open to the community — let's build this together
 
-- **Brooks Price Action** — H/L counting (H1/H2, L1/L2), signal bars, 2BR (two-bar reversal), ii patterns, trap setups
-- **SMC** — order blocks with a strength gate (body ≥ 0.45 ATR, range ≥ 0.8 ATR, close ≥ 70% of range), sweep + MSS (market structure shift), squeeze detection
-- **VSA** — volume-spread analysis, RVOL-based bar coloring (threshold 1.8)
+This project is not meant to be maintained by one person alone. If you trade, code, test, or translate, you are warmly invited to help make these indicators better: improve the logic, share chart samples (failures included), bring backtest notes, expand the toolbox, or improve the docs. We learn by contributing, borrowing from one another, and sharing experience in the open.
 
-Extras: EMA 25/120/200 (default on) and MA 25/120/200 (default off), each line independently toggleable; ★A+ setup grading; anti-climax guard that flags entries when price deviates more than 1.8 ATR from EMA25.
+See **[CONTRIBUTING.md](CONTRIBUTING.md)** for how to take part.
 
-Recommended configuration: disable the weak H1/DB labels, keep only strong signals (Trap / 2BR / MSS / OB).
+
+## 1. Truth System V5.5 (`truth-system-v5.5.pine`, recommended)
+
+Streamlined, deeply optimized main-chart overlay fusing three frameworks. V5.1 (`truth-system-v5.1.pine`) is kept for comparison and rollback.
+
+- **Brooks Price Action** — market cycle & Always-In (deep-overlap ranges auto-switch to two-way TR), H2/L2 and symmetric bull/bear flags (PA_Agent), Follow-Through failure marks, 20-bar MA Gap Bar (MAG) late-trend warning, Measured Move targets from the real 5-bar impulse leg
+- **SMC** — Sweep + MSS (including single-bar pin-bottom/pin-top strong reversals), institutional order-block retests with "leave first, then retest" and deep-pierce validation, FVG zones with auto-clearing on fill
+- **VSA** — volume-spread analysis, RVOL-based bar coloring (threshold 1.8), stopping-volume marks
+
+Extras: display MAs (EMA 24/360, MA 16/200) decoupled from the internal structure baseline (EMA 24/120/200) with short-history fallback for 1W/1D symbols; Squeeze and order-block strength measured against a long ATR(50) baseline; ★A+ setup grading; anti-climax guard that flags chasing beyond 1.8 ATR from the fast line; label priority, de-overlap and cooldown controls to keep the chart clean.
 
 ## 2. HA Extreme Radar v1.4 (`ha-extreme-radar-v1.4.pine`)
 

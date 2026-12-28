@@ -1,0 +1,849 @@
+//@version=6
+// =========================================================================
+// 真理系统 V5.5 Brooks 深度优化版：Brooks PA + SMC + VSA + PA_Agent
+// V5.5 核心逻辑与算法修复（7 项一次性落地）：
+// 1. 绘图均线 (EMA 24/360, MA 16/200) 与结构计算均线 (EMA 24/120/200) 解耦，
+//    并增加 1W/1D 短历史标的自动降级保护，彻底修复多周期面板强度锁死“弱”与粘合带失真；
+// 2. 修复 Squeeze 与 🔥OB 的 ATR(14) 自吞噬漏洞，改用 ATR(50) 长周期基准锁定长时间压缩；
+// 3. ⚡Sweep+MSS 补齐当前 K 线 [0] 单棒针底/针顶强拉反转识别；
+// 4. 修复 PA_Agent H2/L2 趋势中只触发一次的死锁，并用对称多/空 Brooks 紧凑旗形重写旗形突破；
+// 5. 🧱SMC 机构订单块新增“先离开 (≥0.3×ATR) 再回踩”与防深刺穿验证，砍掉横向磨盘假信号；
+// 6. 深度高重叠震荡 (≥55%) 自动切换 Always-In 为双向(TR)，并将 Brooks 周期写入悬停 Tooltip；
+// 7. 🎯Measured Move (MM 1x) 改按近 5 棒真实起爆脉冲波段测算（带防异常插针上限）。
+// =========================================================================
+
+indicator('真理系统 V5.5 Brooks 深度优化版：Brooks PA + SMC + VSA', overlay = true, max_labels_count = 500, max_boxes_count = 500, max_lines_count = 500)
+
+// =========================================================================
+// --- 0. 参数分组 ---
+// =========================================================================
+const string g_ui         = '1. 🎨 界面清爽与标签防重叠'
+const string g_toggle     = '2. 核心功能总开关'
+const string g_ma         = '3. 均线系统 (EMA + MA 实盘精简组)'
+const string g_vsa_fvg    = '4. VSA 荧光量价 & FVG 缺口'
+const string g_signals    = '5. 核心起爆与价格行为信号'
+const string g_brooks_pro = '6. 🧠 Al Brooks 进阶实战模块 (独立开关)'
+const string g_paagent    = '7. PA_Agent 通道与结构位 (保留研究)'
+
+// =========================================================================
+// --- 1. 界面清爽与标签防重叠 ---
+// =========================================================================
+i_lblSize        = input.string('极小 (Tiny)', '🏷️ 主图标签字号', options = ['极小 (Tiny)', '小 (Small)', '中 (Normal)'], group = g_ui)
+i_lblStyle       = input.string('半透明极简胶囊', '🖌️ 标签外观样式', options = ['半透明极简胶囊', '纯文字无底框 (最清爽)'], group = g_ui)
+i_maxTagsPerBar  = input.int(1,     '🎯 单根 K 线最多显示标签数 (悬停看完整明细)', minval = 1, maxval = 3, group = g_ui)
+i_antiOverlap    = input.bool(true, '📐 相邻标签轻量防重叠错位 (≤3棒微错)', group = g_ui)
+i_minSameSideGap = input.int(2,     '⏳ 同向低优信号冷却 K 线数 (0=关闭)', minval = 0, maxval = 10, group = g_ui)
+i_dashSize       = input.string('极小 (Tiny)', '🖥️ 右上角面板字号', options = ['极小 (Tiny)', '小 (Small)'], group = g_ui)
+
+// =========================================================================
+// --- 2. 核心功能总开关 ---
+// =========================================================================
+i_useVolColor   = input.bool(true, '🎨 启用 VSA 荧光 K 线变色', group = g_toggle)
+i_showFVG       = input.bool(true, '🧲 显示 FVG 缺口 (回补自动清除)', group = g_toggle)
+i_showPA        = input.bool(true, '🧠 显示核心 PA / SMC 信号标签', group = g_toggle)
+i_showPA_Agent  = input.bool(true, '📊 启用 PA_Agent 通道策略与结构位', group = g_toggle)
+i_showDashboard = input.bool(true, '🖥️ 显示右上角 SMC+PA 综合作战面板', group = g_toggle)
+i_smcSwingLen   = input.int(5,     '  └─ 多周期面板 SMC 结构回溯周期', minval = 3, maxval = 20, group = g_toggle)
+
+// =========================================================================
+// --- 3. 均线系统 (绘图均线与内部 24/120/200 结构基准解耦) ---
+// =========================================================================
+i_showEmaFast = input.bool(true, '显示 EMA 快线 (紫)', inline = 'ema1', group = g_ma)
+i_emaFastLen  = input.int(24,    '周期', minval = 1,   inline = 'ema1', group = g_ma)
+i_showEmaSlow = input.bool(true, '显示 EMA 慢线 (白)', inline = 'ema2', group = g_ma)
+i_emaSlowLen  = input.int(360,   '周期', minval = 1,   inline = 'ema2', group = g_ma)
+i_showMaFast  = input.bool(true, '显示 MA 快线 (青)',  inline = 'ma1',  group = g_ma)
+i_maFastLen   = input.int(16,    '周期', minval = 1,   inline = 'ma1',  group = g_ma)
+i_showMaSlow  = input.bool(true, '显示 MA 慢线 (灰蓝)', inline = 'ma2', group = g_ma)
+i_maSlowLen   = input.int(200,   '周期', minval = 1,   inline = 'ma2',  group = g_ma)
+
+// =========================================================================
+// --- 4. VSA 荧光量价 & FVG 缺口 ---
+// =========================================================================
+i_volLen        = input.int(50,     'VSA RVOL 周期', minval = 10, group = g_vsa_fvg)
+i_rvolThreshold = input.float(1.8,  'VSA RVOL 放量阈值', minval = 1.0, step = 0.1, group = g_vsa_fvg)
+i_vsaStopping   = input.bool(true,  '⚠️ 标记 异动刹车量 (荧光黄 K)', group = g_vsa_fvg)
+i_stopBodyRatio = input.float(0.25, '  └─ 刹车量实体占比上限', minval = 0.1, maxval = 0.5, step = 0.05, group = g_vsa_fvg)
+i_fvgMinSize    = input.float(0.12, 'FVG 最小缺口幅度 (%)', minval = 0.0, step = 0.02, group = g_vsa_fvg)
+i_mitigateStyle = input.string('触及即回补 (Touch)', 'FVG 回补判定方式', options = ['触及即回补 (Touch)', '完全填满 (Full Fill)'], group = g_vsa_fvg)
+i_fvgMaxBox     = input.int(10,     'FVG 最大保留活跃数 (单边)', minval = 1, maxval = 100, group = g_vsa_fvg)
+
+// =========================================================================
+// --- 5. 核心起爆与价格行为信号 ---
+// =========================================================================
+i_paSweepMSS    = input.bool(true,  '⚡ Sweep + MSS (含单棒针底/针顶强拉反转)', group = g_signals)
+i_sweepLookback = input.int(10,     '  └─ 扫流动性波段回溯 K 线数', minval = 5, maxval = 50, group = g_signals)
+i_paSmcOB       = input.bool(true,  '🧱 SMC 机构订单块回踩 (含先离开再回踩验证)', group = g_signals)
+i_showSmcObBox  = input.bool(true,  '  └─ 显示活跃机构订单块半透明框 (失效自动清除)', group = g_signals)
+i_paSqueeze     = input.bool(true,  '🚀 Squeeze 窄幅箱体压缩释放 (ATR50 基准防漏报)', group = g_signals)
+i_paEngulf      = input.bool(true,  '🔄 Outside Bar (含实体过滤与 🔥贴线压缩高亮)', group = g_signals)
+i_obMinBodyAtr  = input.float(0.45, '  ├─ OB 最小实体门槛 (ATR倍数)', minval = 0.1, maxval = 1.5, step = 0.05, group = g_signals)
+i_obMinRangeAtr = input.float(0.80, '  └─ OB 最小总波幅门槛 (ATR倍数)', minval = 0.3, maxval = 2.0, step = 0.05, group = g_signals)
+i_maxClimaxAtr  = input.float(1.8,  '🛡️ 防高潮：允许偏离快线最大 ATR 倍数', minval = 1.0, maxval = 3.5, step = 0.1, group = g_signals)
+i_showClimaxTag = input.bool(true,  '⚠️ 标记远离均线的末端高潮 [⚠️禁追]', group = g_signals)
+
+// =========================================================================
+// --- 6. Al Brooks 进阶实战模块 (独立开关) ---
+// =========================================================================
+i_bkShowCycle  = input.bool(true, '📊 1. 面板显示 Brooks 市场周期 & 重叠率 / Always-In (零主图噪音)', group = g_brooks_pro)
+i_bkFollowThru = input.bool(true, '🔍 2. Follow-Through 跟随失效提示 (次棒反包起爆标极小 ✕)', group = g_brooks_pro)
+i_bkMagBar     = input.bool(true, '⚠️ 3. MAG 均线缺口 K 线 (连续趋势末段 / MTR 反转预警)', group = g_brooks_pro)
+i_bkMagBars    = input.int(20,    '  └─ MAG 连续同侧运行最少 K 线数 (经典 20 根)', minval = 10, maxval = 40, group = g_brooks_pro)
+i_bkShowMM     = input.bool(true, '🎯 4. Measured Move 等距测量目标线 (5 棒脉冲波段 MM 1x)', group = g_brooks_pro)
+
+// =========================================================================
+// --- 7. PA_Agent 通道与结构位 (保留研究) ---
+// =========================================================================
+i_paagent_showEntry            = input.bool(true,  '显示 PA_Agent 入场与多/空旗形信号 (合并进统一标签)', group = g_paagent)
+i_paagent_showStructuralLevels = input.bool(false, '显示高低点结构位 (Pivot S/R)', group = g_paagent)
+i_paagent_showFib              = input.bool(false, '显示动态斐波那契回撤', group = g_paagent)
+i_fibLookback                  = input.int(50,     '  └─ 斐波那契波段回溯周期', minval = 20, maxval = 200, group = g_paagent)
+
+// =========================================================================
+// --- 核心计算：绘图均线 + 解耦结构基准 (24/120/200) + 长短双 ATR ---
+// =========================================================================
+float emaFast       = ta.ema(close, i_emaFastLen)
+float emaSlow       = ta.ema(close, i_emaSlowLen)
+float maFast        = ta.sma(close, i_maFastLen)
+float maSlow        = ta.sma(close, i_maSlowLen)
+
+// 内部结构基准（固定 120 / 200，避免 EMA360 拉宽粘合带或导致 1W/1D 出现 na）
+float emaStructMid  = ta.ema(close, 120)
+float emaStructSlow = ta.ema(close, 200)
+float _midSafe      = nz(emaStructMid, emaFast)
+float _slowSafe     = nz(emaStructSlow, _midSafe)
+
+float atr      = math.max(ta.atr(14), syminfo.mintick)
+float atr_base = math.max(nz(ta.atr(50), atr), syminfo.mintick) // 长周期波动基准，防长时间横盘 ATR 自吞噬
+float rsi_cur  = ta.rsi(close, 14)
+
+float ribbon_hi        = math.max(emaFast, math.max(_midSafe, _slowSafe))
+float ribbon_lo        = math.min(emaFast, math.min(_midSafe, _slowSafe))
+float ribbon_width_atr = (ribbon_hi - ribbon_lo) / atr_base
+bool  in_tight_squeeze = ribbon_width_atr <= 1.25 and close >= ribbon_lo and close <= ribbon_hi
+bool  is_l3_bull       = close > ribbon_hi and emaFast > math.max(_midSafe, _slowSafe)
+bool  is_l3_bear       = close < ribbon_lo and emaFast < math.min(_midSafe, _slowSafe)
+
+string ribbon_state = in_tight_squeeze ? '⚠️三线粘合绞肉区' : is_l3_bull ? '🟢L3多头全排列' : is_l3_bear ? '🔴L3空头全排列' : '↕️均线阶梯过渡'
+
+// 右上角 MTF 多周期矩阵（固定 24/120/200 + 短历史自动降级保护 + 闭线防重绘）
+f_smc_mtf_calc() =>
+    float _e25  = ta.ema(close, i_emaFastLen)
+    float _e120 = ta.ema(close, 120)
+    float _e200 = ta.ema(close, 200)
+    float _atr  = math.max(ta.atr(14), syminfo.mintick)
+    float _rsi  = ta.rsi(close, 14)
+
+    float _swingHigh = ta.highest(high, i_smcSwingLen)[1]
+    float _swingLow  = ta.lowest(low, i_smcSwingLen)[1]
+
+    bool _has120 = not na(_e120)
+    bool _has200 = not na(_e200)
+
+    int _dir = _has120 ? (close >= _e25 and _e25 >= _e120 ? 1 : close < _e25 and _e25 <= _e120 ? -1 : (close >= _e120 ? 1 : -1)) : (close >= _e25 ? 1 : -1)
+    bool _strongBull = _dir == 1 and (close - _e25) > _atr * 0.25 and (_has200 ? (_e25 > _e120 and _e120 > _e200) : _has120 ? (_e25 > _e120) : (_e25 > nz(_e25[3], _e25)))
+    bool _strongBear = _dir == -1 and (_e25 - close) > _atr * 0.25 and (_has200 ? (_e25 < _e120 and _e120 < _e200) : _has120 ? (_e25 < _e120) : (_e25 < nz(_e25[3], _e25)))
+    int  _strength   = _strongBull or _strongBear ? 1 : 0
+
+    bool _bullWarn = _dir == 1 and ((high > _swingHigh and close < _swingHigh) or _rsi > 72 or low < _swingLow)
+    bool _bearWarn = _dir == -1 and ((low < _swingLow and close > _swingLow) or _rsi < 28 or high > _swingHigh)
+    int  _warn     = _bullWarn or _bearWarn ? 1 : 0
+
+    int _off = barstate.isrealtime ? 1 : 0
+    [_dir[_off], _strength[_off], _warn[_off]]
+
+f_get_mtf_data(_tf) =>
+    request.security(syminfo.tickerid, _tf, f_smc_mtf_calc(), gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+[w1_dir, w1_str, w1_warn] = f_get_mtf_data('1W')
+[d1_dir, d1_str, d1_warn] = f_get_mtf_data('1D')
+[h4_dir, h4_str, h4_warn] = f_get_mtf_data('240')
+[h2_dir, h2_str, h2_warn] = f_get_mtf_data('120')
+[h1_dir, h1_str, h1_warn] = f_get_mtf_data('60')
+
+// =========================================================================
+// --- VSA 量价荧光着色 ---
+// =========================================================================
+float body       = math.abs(close - open)
+float hl_range   = math.max(high - low, syminfo.mintick)
+float lower_wick = math.min(open, close) - low
+float upper_wick = high - math.max(open, close)
+bool  isUp       = close >= open
+
+float volAvg        = ta.sma(volume, i_volLen)
+bool  isHighVol     = volume > volAvg * i_rvolThreshold
+bool  isStoppingVol = i_vsaStopping and isHighVol and body < hl_range * i_stopBodyRatio
+
+color barCol = na
+if i_useVolColor
+    barCol := isStoppingVol ? #FFFF00 : isUp ? (isHighVol ? #00FF00 : #0B3B17) : (isHighVol ? #FF0055 : #4A0000)
+barcolor(barCol)
+
+// =========================================================================
+// --- FVG 缺口管理 (回补自动清除，无残影) ---
+// =========================================================================
+var box[] bull_fvgs = array.new_box()
+var box[] bear_fvgs = array.new_box()
+bool  fvg_bull  = low > high[2]
+bool  fvg_bear  = high < low[2]
+float range_pct = (high[1] - low[1]) / math.max(close[1], syminfo.mintick) * 100
+
+if i_showFVG
+    if fvg_bull and range_pct > i_fvgMinSize
+        array.push(bull_fvgs, box.new(bar_index - 2, low, bar_index, high[2], border_color = color.new(color.green, 84), bgcolor = color.new(color.green, 88), extend = extend.right))
+        if array.size(bull_fvgs) > i_fvgMaxBox
+            box.delete(array.shift(bull_fvgs))
+
+    if fvg_bear and range_pct > i_fvgMinSize
+        array.push(bear_fvgs, box.new(bar_index - 2, low[2], bar_index, high, border_color = color.new(color.red, 84), bgcolor = color.new(color.red, 88), extend = extend.right))
+        if array.size(bear_fvgs) > i_fvgMaxBox
+            box.delete(array.shift(bear_fvgs))
+
+    bool is_touch = i_mitigateStyle == '触及即回补 (Touch)'
+    if array.size(bull_fvgs) > 0
+        for i = array.size(bull_fvgs) - 1 to 0 by 1
+            box b = array.get(bull_fvgs, i)
+            if is_touch ? low < box.get_top(b) : low <= box.get_bottom(b)
+                box.delete(b)
+                array.remove(bull_fvgs, i)
+
+    if array.size(bear_fvgs) > 0
+        for i = array.size(bear_fvgs) - 1 to 0 by 1
+            box b = array.get(bear_fvgs, i)
+            if is_touch ? high > box.get_bottom(b) : high >= box.get_top(b)
+                box.delete(b)
+                array.remove(bear_fvgs, i)
+
+// =========================================================================
+// --- 核心 Brooks PA：实体过滤 OB / 贴线压缩 🔥OB (ATR50 基准) / 防高潮 ---
+// =========================================================================
+float bull_ext_fast = (close - emaFast) / atr
+float bear_ext_fast = (emaFast - close) / atr
+float bull_ext_mid  = (close - _midSafe) / atr
+float bear_ext_mid  = (_midSafe - close) / atr
+
+bool pinch_bull_ema = (bull_ext_fast >= -0.40 and bull_ext_fast <= 0.55) or (bull_ext_mid >= -0.35 and bull_ext_mid <= 0.55)
+bool pinch_bear_ema = (bear_ext_fast >= -0.40 and bear_ext_fast <= 0.55) or (bear_ext_mid >= -0.35 and bear_ext_mid <= 0.55)
+bool pre_squeeze    = ta.sma(hl_range, 6)[1] <= atr_base * 0.85 and math.abs(emaFast[1] - emaFast[7]) / atr_base <= 1.25
+
+bool has_ob_power = body >= atr * i_obMinBodyAtr and hl_range >= atr * i_obMinRangeAtr and body / hl_range >= 0.46
+bool rawBullOB    = i_paEngulf and isUp and high > high[1] and low < low[1] and close >= low + hl_range * 0.70 and upper_wick <= hl_range * 0.25 and has_ob_power
+bool rawBearOB    = i_paEngulf and (not isUp) and high > high[1] and low < low[1] and close <= low + hl_range * 0.30 and lower_wick <= hl_range * 0.25 and has_ob_power
+
+bool isBullClimaxBar = rawBullOB and (bull_ext_fast > i_maxClimaxAtr or (bull_ext_fast > 1.2 and rsi_cur > 72))
+bool isBearClimaxBar = rawBearOB and (bear_ext_fast > i_maxClimaxAtr or (bear_ext_fast > 1.2 and rsi_cur < 28))
+
+bool isBullEngulf  = rawBullOB and (not isBullClimaxBar)
+bool isBearEngulf  = rawBearOB and (not isBearClimaxBar)
+bool isBullPinchOB = isBullEngulf and pinch_bull_ema and pre_squeeze
+bool isBearPinchOB = isBearEngulf and pinch_bear_ema and pre_squeeze
+
+float lookbackHigh = ta.highest(high, i_sweepLookback)[1]
+float lookbackLow  = ta.lowest(low, i_sweepLookback)[1]
+
+// =========================================================================
+// --- 核心起爆信号 1：SMC Sweep + MSS (V5.5 补齐当前棒 [0] 单棒强拉扫荡) ---
+// =========================================================================
+float lookbackHigh3  = ta.highest(high, 3)[1]
+float lookbackLow3   = ta.lowest(low, 3)[1]
+bool  swept_low_3    = (low < lookbackLow) or (low[1] < lookbackLow[1]) or (low[2] < lookbackLow[2]) or (low[3] < lookbackLow[3])
+bool  swept_high_3   = (high > lookbackHigh) or (high[1] > lookbackHigh[1]) or (high[2] > lookbackHigh[2]) or (high[3] > lookbackHigh[3])
+bool  isBullSweepMSS = i_paSweepMSS and swept_low_3 and isUp and body >= atr * 0.60 and (body / hl_range) >= 0.52 and close > lookbackHigh3
+bool  isBearSweepMSS = i_paSweepMSS and swept_high_3 and (not isUp) and body >= atr * 0.60 and (body / hl_range) >= 0.52 and close < lookbackLow3
+
+// =========================================================================
+// --- 核心起爆信号 2：Squeeze 窄幅箱体压缩释放 (V5.5 采用 ATR50 基准防漏报) ---
+// =========================================================================
+float hl_sma5       = ta.sma(hl_range, 5)[1]
+float lookbackHigh5 = ta.highest(high, 5)[1]
+float lookbackLow5  = ta.lowest(low, 5)[1]
+bool  is_sqz_box    = (hl_sma5 <= atr_base * 0.68) and ((lookbackHigh5 - lookbackLow5) <= atr_base * 1.85)
+bool  isBullSqueeze = i_paSqueeze and is_sqz_box and isUp and body >= atr * 0.80 and (body / hl_range) >= 0.55 and close > lookbackHigh5
+bool  isBearSqueeze = i_paSqueeze and is_sqz_box and (not isUp) and body >= atr * 0.80 and (body / hl_range) >= 0.55 and close < lookbackLow5
+
+// =========================================================================
+// --- 核心起爆信号 3：SMC 机构订单块回踩 (V5.5 新增“先离开再回踩”+防深刺穿) ---
+// =========================================================================
+var float[] smc_bull_hi   = array.new_float()
+var float[] smc_bull_lo   = array.new_float()
+var int[]   smc_bull_bi   = array.new_int()
+var box[]   smc_bull_box  = array.new_box()
+var bool[]  smc_bull_left = array.new_bool()
+
+var float[] smc_bear_hi   = array.new_float()
+var float[] smc_bear_lo   = array.new_float()
+var int[]   smc_bear_bi   = array.new_int()
+var box[]   smc_bear_box  = array.new_box()
+var bool[]  smc_bear_left = array.new_bool()
+
+bool isBullSmcOB = false
+bool isBearSmcOB = false
+
+if array.size(smc_bull_hi) > 0
+    for k = array.size(smc_bull_hi) - 1 to 0 by 1
+        float _hi   = array.get(smc_bull_hi, k)
+        float _lo   = array.get(smc_bull_lo, k)
+        int   _bi   = array.get(smc_bull_bi, k)
+        box   _bx   = array.get(smc_bull_box, k)
+        bool  _left = array.get(smc_bull_left, k)
+        if not _left and low > _hi + atr * 0.30
+            _left := true
+            array.set(smc_bull_left, k, true)
+        bool _retest = _left and (bar_index - _bi >= 2) and low <= _hi and close >= _lo and low >= _lo - atr * 0.35 and isUp and body >= atr * 0.40 and close >= low + hl_range * 0.60
+        bool _dead   = (bar_index - _bi > 40) or close < _lo or low < _lo - atr * 0.60
+        if _retest or _dead
+            if _retest and i_paSmcOB
+                isBullSmcOB := true
+            if not na(_bx)
+                box.delete(_bx)
+            array.remove(smc_bull_hi, k)
+            array.remove(smc_bull_lo, k)
+            array.remove(smc_bull_bi, k)
+            array.remove(smc_bull_box, k)
+            array.remove(smc_bull_left, k)
+        else if not na(_bx)
+            box.set_right(_bx, bar_index + 3)
+
+if array.size(smc_bear_hi) > 0
+    for k = array.size(smc_bear_hi) - 1 to 0 by 1
+        float _hi   = array.get(smc_bear_hi, k)
+        float _lo   = array.get(smc_bear_lo, k)
+        int   _bi   = array.get(smc_bear_bi, k)
+        box   _bx   = array.get(smc_bear_box, k)
+        bool  _left = array.get(smc_bear_left, k)
+        if not _left and high < _lo - atr * 0.30
+            _left := true
+            array.set(smc_bear_left, k, true)
+        bool _retest = _left and (bar_index - _bi >= 2) and high >= _lo and close <= _hi and high <= _hi + atr * 0.35 and (not isUp) and body >= atr * 0.40 and close <= low + hl_range * 0.40
+        bool _dead   = (bar_index - _bi > 40) or close > _hi or high > _hi + atr * 0.60
+        if _retest or _dead
+            if _retest and i_paSmcOB
+                isBearSmcOB := true
+            if not na(_bx)
+                box.delete(_bx)
+            array.remove(smc_bear_hi, k)
+            array.remove(smc_bear_lo, k)
+            array.remove(smc_bear_bi, k)
+            array.remove(smc_bear_box, k)
+            array.remove(smc_bear_left, k)
+        else if not na(_bx)
+            box.set_right(_bx, bar_index + 3)
+
+if low > high[2] and isUp[1] and body[1] >= atr[1] * 0.85
+    int _obOff = not isUp[2] ? 2 : not isUp[3] ? 3 : not isUp[4] ? 4 : -1
+    if _obOff != -1
+        float _obHi = high[_obOff]
+        float _obLo = low[_obOff]
+        box   _nbx  = i_paSmcOB and i_showSmcObBox ? box.new(bar_index - _obOff, _obHi, bar_index + 3, _obLo, border_color = color.new(#00BFA5, 55), bgcolor = color.new(#00BFA5, 90)) : na
+        array.push(smc_bull_hi, _obHi)
+        array.push(smc_bull_lo, _obLo)
+        array.push(smc_bull_bi, bar_index)
+        array.push(smc_bull_box, _nbx)
+        array.push(smc_bull_left, low > _obHi + atr * 0.30)
+        if array.size(smc_bull_hi) > 5
+            array.shift(smc_bull_hi)
+            array.shift(smc_bull_lo)
+            array.shift(smc_bull_bi)
+            array.shift(smc_bull_left)
+            box _oldBx = array.shift(smc_bull_box)
+            if not na(_oldBx)
+                box.delete(_oldBx)
+
+if high < low[2] and (not isUp[1]) and body[1] >= atr[1] * 0.85
+    int _obOff = isUp[2] ? 2 : isUp[3] ? 3 : isUp[4] ? 4 : -1
+    if _obOff != -1
+        float _obHi = high[_obOff]
+        float _obLo = low[_obOff]
+        box   _nbx  = i_paSmcOB and i_showSmcObBox ? box.new(bar_index - _obOff, _obHi, bar_index + 3, _obLo, border_color = color.new(#FF5252, 55), bgcolor = color.new(#FF5252, 90)) : na
+        array.push(smc_bear_hi, _obHi)
+        array.push(smc_bear_lo, _obLo)
+        array.push(smc_bear_bi, bar_index)
+        array.push(smc_bear_box, _nbx)
+        array.push(smc_bear_left, high < _obLo - atr * 0.30)
+        if array.size(smc_bear_hi) > 5
+            array.shift(smc_bear_hi)
+            array.shift(smc_bear_lo)
+            array.shift(smc_bear_bi)
+            array.shift(smc_bear_left)
+            box _oldBx = array.shift(smc_bear_box)
+            if not na(_oldBx)
+                box.delete(_oldBx)
+
+// ★A+ 放量关键位共振（覆盖 EMA 快线 / 结构中线 / MA 快线价值区）
+bool near_value_zone = (low <= emaFast + atr * 0.55 and high >= emaFast - atr * 0.55) or (low <= _midSafe + atr * 0.55 and high >= _midSafe - atr * 0.55) or (low <= maFast + atr * 0.45 and high >= maFast - atr * 0.45)
+bool is_bull_A_plus  = (isBullEngulf or isBullSweepMSS or isBullSmcOB or isBullSqueeze) and near_value_zone and isHighVol and (not isBullClimaxBar)
+bool is_bear_A_plus  = (isBearEngulf or isBearSweepMSS or isBearSmcOB or isBearSqueeze) and near_value_zone and isHighVol and (not isBearClimaxBar)
+
+// =========================================================================
+// --- Al Brooks 4 大进阶实战模块 (V5.5 深化优化) ---
+// =========================================================================
+float emaFast_slope = ta.change(emaFast, 8)
+
+// --- 模块 1：K 线重叠率 + Spike 突破 + Always-In (深度震荡自动切双向 TR) ---
+float pair_union   = math.max(math.max(high, high[1]) - math.min(low, low[1]), syminfo.mintick)
+float pair_overlap = math.max(0.0, math.min(high, high[1]) - math.max(low, low[1])) / pair_union
+float overlap_pct  = ta.sma(pair_overlap, 8) * 100.0
+
+bool strong_bull_bar = isUp and body >= atr * 0.65 and (body / hl_range) >= 0.55 and close >= low + hl_range * 0.70
+bool strong_bear_bar = (not isUp) and body >= atr * 0.65 and (body / hl_range) >= 0.55 and close <= low + hl_range * 0.30
+bool is_bull_spike   = (strong_bull_bar and strong_bull_bar[1]) or (isUp and body >= atr * 1.45 and (body / hl_range) >= 0.65)
+bool is_bear_spike   = (strong_bear_bar and strong_bear_bar[1]) or ((not isUp) and body >= atr * 1.45 and (body / hl_range) >= 0.65)
+
+var int aid_dir = 0
+if is_bull_spike or isBullSweepMSS or isBullSqueeze or (close > emaFast and close[1] > emaFast[1] and emaFast_slope > 0 and overlap_pct < 50)
+    aid_dir := 1
+else if is_bear_spike or isBearSweepMSS or isBearSqueeze or (close < emaFast and close[1] < emaFast[1] and emaFast_slope < 0 and overlap_pct < 50)
+    aid_dir := -1
+else if overlap_pct >= 55 or in_tight_squeeze
+    aid_dir := 0 // 深度震荡自动回归双向 TR，不死抱陈旧方向
+
+string bk_cycle = is_bull_spike ? '🚀强多突破(Spike)' : is_bear_spike ? '💥强空突破(Spike)' : (overlap_pct >= 52 or in_tight_squeeze) ? '📦高重叠震荡(TR)' : aid_dir == 1 and close > emaFast ? (overlap_pct <= 36 ? '📈窄多头通道' : '↗️宽多头通道') : aid_dir == -1 and close < emaFast ? (overlap_pct <= 36 ? '📉窄空头通道' : '↘️宽空头通道') : '⚖️双向过渡'
+
+// --- 模块 2：Follow-Through 跟随 K 线失效检测 ---
+bool prev_bull_impulse = isBullSweepMSS[1] or isBullSqueeze[1] or isBullPinchOB[1]
+bool prev_bear_impulse = isBearSweepMSS[1] or isBearSqueeze[1] or isBearPinchOB[1]
+
+bool ft_bull_fail = i_bkFollowThru and prev_bull_impulse and (not isUp) and (body / hl_range) >= 0.40 and close < (open[1] + close[1]) * 0.5
+bool ft_bear_fail = i_bkFollowThru and prev_bear_impulse and isUp and (body / hl_range) >= 0.40 and close > (open[1] + close[1]) * 0.5
+
+if ft_bull_fail
+    label.new(bar_index, high, '✕', yloc = yloc.abovebar, color = color.new(color.black, 100), textcolor = #FFB300, style = label.style_none, size = size.tiny, tooltip = '✕ Follow-Through 失效：前一根多头起爆未能获得跟随，次棒反向吞破中位，谨防假突破')
+if ft_bear_fail
+    label.new(bar_index, low, '✕', yloc = yloc.belowbar, color = color.new(color.black, 100), textcolor = #FFB300, style = label.style_none, size = size.tiny, tooltip = '✕ Follow-Through 失效：前一根空头起爆未能获得跟随，次棒反向吞破中位，谨防假跌破')
+
+// --- 模块 3：20-Bar MA Gap Bar (MAG 均线缺口 K 线，趋势末段/MTR 预警) ---
+var int  bars_above_ema = 0
+var int  bars_below_ema = 0
+var bool bull_mag_armed = false
+var bool bear_mag_armed = false
+
+if close > emaFast
+    bars_above_ema += 1
+    bars_below_ema := 0
+    if bars_above_ema >= i_bkMagBars
+        bull_mag_armed := true
+else if close < emaFast
+    bars_below_ema += 1
+    bars_above_ema := 0
+    if bars_below_ema >= i_bkMagBars
+        bear_mag_armed := true
+
+bool is_bull_mag_gap = i_bkMagBar and bull_mag_armed and high < emaFast
+bool is_bear_mag_gap = i_bkMagBar and bear_mag_armed and low > emaFast
+
+if is_bull_mag_gap
+    bull_mag_armed := false
+    label.new(bar_index, low, 'MAG', yloc = yloc.belowbar, color = color.new(#AB47BC, 45), textcolor = color.white, style = label.style_label_up, size = size.tiny, tooltip = '⚠️ 多头末段 MAG 均线缺口：连续 ' + str.tostring(i_bkMagBars) + '+ 根在均线上方后首次整根 K 线脱离至均线下方，常预示最后一次测试前高后酝酿主要趋势反转 (MTR)')
+
+if is_bear_mag_gap
+    bear_mag_armed := false
+    label.new(bar_index, high, 'MAG', yloc = yloc.abovebar, color = color.new(#AB47BC, 45), textcolor = color.white, style = label.style_label_down, size = size.tiny, tooltip = '⚠️ 空头末段 MAG 均线缺口：连续 ' + str.tostring(i_bkMagBars) + '+ 根在均线下方后首次整根 K 线脱离至均线上方，常预示最后一次测试前低后酝酿主要趋势反转 (MTR)')
+
+// --- 模块 4：Measured Move 等距测量目标位 (V5.5 改按近 5 棒真实起爆脉冲测算 + 防异常极值) ---
+var line  mm_line   = na
+var label mm_lbl    = na
+var float mm_target = na
+var int   mm_dir    = 0
+var int   mm_bar    = -1000
+var bool  mm_hit    = false
+
+float swing_low_5  = ta.lowest(low, 5)
+float swing_high_5 = ta.highest(high, 5)
+
+bool new_bull_mm = i_bkShowMM and (isBullSqueeze or isBullSweepMSS or isBullPinchOB)
+bool new_bear_mm = i_bkShowMM and (isBearSqueeze or isBearSweepMSS or isBearPinchOB)
+
+if new_bull_mm or new_bear_mm
+    line.delete(mm_line)
+    label.delete(mm_lbl)
+    mm_bar := bar_index
+    mm_hit := false
+    if new_bull_mm
+        float _raw_leg = isBullSqueeze ? (lookbackHigh5 - lookbackLow5) : (high - swing_low_5)
+        float _leg     = math.min(math.max(_raw_leg, atr * 1.2), atr_base * 4.5)
+        mm_target := (isBullSqueeze ? lookbackHigh5 : high) + _leg
+        mm_dir    := 1
+    else
+        float _raw_leg = isBearSqueeze ? (lookbackHigh5 - lookbackLow5) : (swing_high_5 - low)
+        float _leg     = math.min(math.max(_raw_leg, atr * 1.2), atr_base * 4.5)
+        mm_target := (isBearSqueeze ? lookbackLow5 : low) - _leg
+        mm_dir    := -1
+    color _mc = mm_dir == 1 ? color.new(#00E5FF, 35) : color.new(#FF5252, 35)
+    mm_line := line.new(bar_index, mm_target, bar_index + 6, mm_target, color = _mc, style = line.style_dashed, width = 1)
+    mm_lbl  := label.new(bar_index + 6, mm_target, 'MM 1x ' + str.tostring(mm_target, format.mintick), color = color.new(color.black, 100), textcolor = _mc, style = label.style_label_left, size = size.tiny, tooltip = '🎯 Brooks 脉冲波段等距测量目标位 (1:1 Measured Move)')
+else if i_bkShowMM and not na(mm_line) and not mm_hit
+    bool _reached = (mm_dir == 1 and high >= mm_target) or (mm_dir == -1 and low <= mm_target)
+    if _reached
+        mm_hit := true
+        line.set_x2(mm_line, bar_index)
+        label.set_x(mm_lbl, bar_index)
+        label.set_text(mm_lbl, 'MM✓')
+    else if (bar_index - mm_bar) <= 35
+        line.set_x2(mm_line, bar_index + 5)
+        label.set_x(mm_lbl, bar_index + 5)
+
+// =========================================================================
+// --- PA_Agent 通道策略与结构位 (V5.5 修复 H2/L2 死锁 + 重写对称 Brooks 多/空旗形) ---
+// =========================================================================
+float ph = ta.pivothigh(high, 10, 10)
+float pl = ta.pivotlow(low, 10, 10)
+
+var float last_ph = na
+var float last_pl = na
+var line sr_high_line = na
+var line sr_low_line  = na
+
+if not na(ph)
+    last_ph := ph
+    if i_showPA_Agent and i_paagent_showStructuralLevels
+        line.delete(sr_high_line)
+        sr_high_line := line.new(bar_index - 10, last_ph, bar_index, last_ph, color = color.new(color.red, 40), style = line.style_dashed, extend = extend.right)
+
+if not na(pl)
+    last_pl := pl
+    if i_showPA_Agent and i_paagent_showStructuralLevels
+        line.delete(sr_low_line)
+        sr_low_line := line.new(bar_index - 10, last_pl, bar_index, last_pl, color = color.new(color.green, 40), style = line.style_dashed, extend = extend.right)
+
+string channel_type = close > emaFast and emaFast_slope > 0 ? (not na(last_ph) and close > last_ph ? '趋势通道 (强多)' : '上涨通道') : close < emaFast and emaFast_slope < 0 ? (not na(last_pl) and close < last_pl ? '趋势通道 (强空)' : '下跌通道') : '震荡区间'
+string market_state = close > emaFast and emaFast_slope > 0 and emaFast >= _midSafe ? '多头趋势' : close < emaFast and emaFast_slope < 0 and emaFast <= _midSafe ? '空头趋势' : '震荡整理'
+
+// 修复 H2/L2 状态机死锁：创 10 棒新高/新低后自动重置开启下一段回调计数
+var float high1_price = na
+var int   high1_count = 0
+bool pa_h1_trig = false
+bool pa_h2_trig = false
+
+float highest_close_5 = ta.highest(close, 5)[1]
+float lowest_close_5  = ta.lowest(close, 5)[1]
+float highest_high_10 = ta.highest(high, 10)[1]
+float lowest_low_10   = ta.lowest(low, 10)[1]
+
+if close <= emaFast or high > highest_high_10
+    high1_count := 0
+    high1_price := na
+else
+    if close > open and close < highest_close_5
+        if high1_count == 0
+            high1_price := high
+            high1_count := 1
+            pa_h1_trig := true
+        else if high1_count == 2 and high > high[1]
+            pa_h2_trig := true
+            high1_count := 3
+    else if close < open and high1_count == 1
+        high1_count := 2
+
+var float low1_price = na
+var int   low1_count = 0
+bool pa_l1_trig = false
+bool pa_l2_trig = false
+
+if close >= emaFast or low < lowest_low_10
+    low1_count := 0
+    low1_price := na
+else
+    if close < open and close > lowest_close_5
+        if low1_count == 0
+            low1_price := low
+            low1_count := 1
+            pa_l1_trig := true
+        else if low1_count == 2 and low < low[1]
+            pa_l2_trig := true
+            low1_count := 3
+    else if close > open and low1_count == 1
+        low1_count := 2
+
+// 重写对称 Brooks 多/空紧凑旗形突破（强推进 + 2~5 棒不破中位回调 + 强实体突破）
+var int   bf_bar = -1000
+var float bf_mid = na
+var int   sf_bar = -1000
+var float sf_mid = na
+
+if (is_bull_spike or (strong_bull_bar and close > highest_high_10)) and close > emaFast
+    bf_bar := bar_index
+    bf_mid := (math.min(low, low[1]) + high) * 0.5
+
+if (is_bear_spike or (strong_bear_bar and close < lowest_low_10)) and close < emaFast
+    sf_bar := bar_index
+    sf_mid := (math.max(high, high[1]) + low) * 0.5
+
+int  bf_age = bar_index - bf_bar
+int  sf_age = bar_index - sf_bar
+bool bull_flag_bo = bf_age >= 2 and bf_age <= 5 and not na(bf_mid) and ta.lowest(low, 2)[1] >= bf_mid and close > lookbackHigh3 and isUp and (body / hl_range) >= 0.50 and body >= atr * 0.50 and close > emaFast
+bool bear_flag_bo = sf_age >= 2 and sf_age <= 5 and not na(sf_mid) and ta.highest(high, 2)[1] <= sf_mid and close < lookbackLow3 and (not isUp) and (body / hl_range) >= 0.50 and body >= atr * 0.50 and close < emaFast
+
+if bull_flag_bo
+    bf_bar := -1000
+if bear_flag_bo
+    sf_bar := -1000
+
+// 动态斐波那契回撤位
+float fib_top     = ta.highest(high, i_fibLookback)
+float fib_bottom  = ta.lowest(low, i_fibLookback)
+int   fib_top_bar = ta.highestbars(high, i_fibLookback)
+int   fib_bot_bar = ta.lowestbars(low, i_fibLookback)
+
+var line[]  fib_lines  = array.new_line()
+var label[] fib_labels = array.new_label()
+
+if barstate.islast and i_showPA_Agent and i_paagent_showFib and not na(fib_top) and not na(fib_bottom) and fib_top > fib_bottom
+    if array.size(fib_lines) > 0
+        for i = 0 to array.size(fib_lines) - 1 by 1
+            line.delete(array.get(fib_lines, i))
+        array.clear(fib_lines)
+    if array.size(fib_labels) > 0
+        for i = 0 to array.size(fib_labels) - 1 by 1
+            label.delete(array.get(fib_labels, i))
+        array.clear(fib_labels)
+
+    int start_bar = bar_index + math.min(fib_top_bar, fib_bot_bar)
+    float[]  ratios = array.from(0.0, 0.236, 0.382, 0.5, 0.618, 0.786, 1.0)
+    string[] names  = array.from('0.0%', '23.6%', '38.2%', '50.0%', '61.8%', '78.6%', '100.0%')
+
+    for i = 0 to array.size(ratios) - 1 by 1
+        float r   = array.get(ratios, i)
+        float lvl = fib_top - (fib_top - fib_bottom) * r
+        color c   = r == 0.5 or r == 0.618 ? color.new(color.aqua, 30) : color.new(color.blue, 60)
+        array.push(fib_lines,  line.new(start_bar, lvl, bar_index + 5, lvl, color = c, style = line.style_dotted, width = 1))
+        array.push(fib_labels, label.new(bar_index + 5, lvl, text = 'Fib ' + array.get(names, i), color = color.new(color.black, 100), textcolor = c, style = label.style_label_left, size = size.tiny))
+
+bool htf_bull_align = h2_dir == 1 and h4_dir == 1
+bool htf_bear_align = h2_dir == -1 and h4_dir == -1
+
+string entry_suggestion = '等待信号'
+if in_tight_squeeze
+    entry_suggestion := '⚠️三线粘合绞肉区(慎追)'
+else if channel_type == '上涨通道' or channel_type == '趋势通道 (强多)'
+    entry_suggestion := pa_h2_trig ? (htf_bull_align ? '★ 顺势做多 (H2)' : '短多反弹 (注意大周期)') : high1_count == 2 ? 'High 2 准备中' : pa_h1_trig ? '轻仓试多 (H1)' : '等待信号'
+else if channel_type == '下跌通道' or channel_type == '趋势通道 (强空)'
+    entry_suggestion := pa_l2_trig ? (htf_bear_align ? '★ 顺势做空 (L2)' : '短空回调 (注意大周期)') : low1_count == 2 ? 'Low 2 准备中' : pa_l1_trig ? '轻仓试空 (L1)' : '等待信号'
+
+// =========================================================================
+// --- 统一渲染引擎：优先级精选 + Brooks 周期 Tooltip + 3 层阶梯防重叠 ---
+// =========================================================================
+string lbl_size_val  = i_lblSize == '极小 (Tiny)' ? size.tiny : i_lblSize == '小 (Small)' ? size.small : size.normal
+string dash_size_val = i_dashSize == '极小 (Tiny)' ? size.tiny : size.small
+bool   is_text_only  = i_lblStyle == '纯文字无底框 (最清爽)'
+
+string[] bull_short = array.new_string()
+string[] bull_full  = array.new_string()
+string[] bear_short = array.new_string()
+string[] bear_full  = array.new_string()
+
+bool allow_pa_agent_lbl = i_showPA_Agent and i_paagent_showEntry
+
+if i_showPA
+    // 多头优先级：⚡MSS > 🧱机构 > 🔥OB > 🚀破 > 🚩多旗 > OB > H2
+    if isBullSweepMSS
+        array.push(bull_short, in_tight_squeeze ? '⚡粘MSS' : '⚡MSS')
+        array.push(bull_full,  in_tight_squeeze ? '⚡ 粘合区 Sweep+MSS (扫流动性位移)' : '⚡ Sweep+MSS (扫流动性位移)')
+    if isBullSmcOB
+        array.push(bull_short, '🧱机构')
+        array.push(bull_full,  '🧱 SMC 机构订单块有效回踩')
+    if isBullPinchOB
+        array.push(bull_short, '🔥OB')
+        array.push(bull_full,  '🔥 贴线压缩外包线 (Pinch OB)')
+    if isBullSqueeze
+        array.push(bull_short, '🚀破')
+        array.push(bull_full,  '🚀 Squeeze 窄幅箱体压缩释放')
+    if allow_pa_agent_lbl and bull_flag_bo
+        array.push(bull_short, '🚩多旗')
+        array.push(bull_full,  '🚩 Brooks 紧凑多头旗形突破')
+    if isBullEngulf and not isBullPinchOB
+        array.push(bull_short, 'OB')
+        array.push(bull_full,  '🔄 外包线 (Outside Bar)')
+    if allow_pa_agent_lbl and pa_h2_trig and not in_tight_squeeze
+        array.push(bull_short, 'H2')
+        array.push(bull_full,  '📊 PA_Agent High 2 入场')
+
+    // 空头优先级：⚡MSS > 🧱机构 > 🔥OB > 🚀破 > 🚩空旗 > OB > L2
+    if isBearSweepMSS
+        array.push(bear_short, in_tight_squeeze ? '⚡粘MSS' : '⚡MSS')
+        array.push(bear_full,  in_tight_squeeze ? '⚡ 粘合区 Sweep+MSS (扫流动性位移)' : '⚡ Sweep+MSS (扫流动性位移)')
+    if isBearSmcOB
+        array.push(bear_short, '🧱机构')
+        array.push(bear_full,  '🧱 SMC 机构订单块有效回踩')
+    if isBearPinchOB
+        array.push(bear_short, '🔥OB')
+        array.push(bear_full,  '🔥 贴线压缩外包线 (Pinch OB)')
+    if isBearSqueeze
+        array.push(bear_short, '🚀破')
+        array.push(bear_full,  '🚀 Squeeze 窄幅箱体压缩释放')
+    if allow_pa_agent_lbl and bear_flag_bo
+        array.push(bear_short, '🚩空旗')
+        array.push(bear_full,  '🚩 Brooks 紧凑空头旗形跌破')
+    if isBearEngulf and not isBearPinchOB
+        array.push(bear_short, 'OB')
+        array.push(bear_full,  '🔄 外包线 (Outside Bar)')
+    if allow_pa_agent_lbl and pa_l2_trig and not in_tight_squeeze
+        array.push(bear_short, 'L2')
+        array.push(bear_full,  '📊 PA_Agent Low 2 入场')
+else if allow_pa_agent_lbl
+    if bull_flag_bo
+        array.push(bull_short, '🚩多旗')
+        array.push(bull_full,  '🚩 Brooks 紧凑多头旗形突破')
+    if bear_flag_bo
+        array.push(bear_short, '🚩空旗')
+        array.push(bear_full,  '🚩 Brooks 紧凑空头旗形跌破')
+    if pa_h2_trig and not in_tight_squeeze
+        array.push(bull_short, 'H2')
+        array.push(bull_full,  '📊 PA_Agent High 2 入场')
+    if pa_l2_trig and not in_tight_squeeze
+        array.push(bear_short, 'L2')
+        array.push(bear_full,  '📊 PA_Agent Low 2 入场')
+
+// 末端高潮禁追提示
+bool bull_is_climax_warn = false
+bool bear_is_climax_warn = false
+if i_showPA and i_showClimaxTag
+    if isBullClimaxBar and array.size(bull_short) == 0
+        array.push(bear_short, '⚠️禁追')
+        array.push(bear_full,  '⚠️ 末端高潮外包线（偏离快线过远，谨慎追多）')
+        bear_is_climax_warn := true
+    if isBearClimaxBar and array.size(bear_short) == 0
+        array.push(bull_short, '⚠️禁追')
+        array.push(bull_full,  '⚠️ 末端高潮外包线（偏离快线过远，谨慎追空）')
+        bull_is_climax_warn := true
+
+string tip_ctx = '\n📊 周期: ' + bk_cycle + ' | 重叠 ' + str.tostring(overlap_pct, '#') + '%' + (overlap_pct >= 52 ? ' (震荡宜快进快出)' : '')
+
+f_build_label_text(_shorts, _fulls, _is_a_plus, _max_n, _header, _ctx) =>
+    int _cnt = array.size(_shorts)
+    string _txt = ''
+    string _tip = ''
+    if _cnt > 0
+        int _show_n = math.min(_cnt, _max_n)
+        for i = 0 to _show_n - 1 by 1
+            _txt += (i > 0 ? ' ' : '') + array.get(_shorts, i)
+        if _cnt > _show_n
+            _txt += '+' + str.tostring(_cnt - _show_n)
+        if _is_a_plus
+            _txt := '★' + _txt
+        _tip := _header + (_is_a_plus ? ' [★A+ 放量关键位共振]' : '') + ' (' + str.tostring(_cnt) + '项)'
+        for i = 0 to _cnt - 1 by 1
+            _tip += '\n• ' + array.get(_fulls, i)
+        _tip += _ctx
+    [_txt, _tip]
+
+bool is_bull_vip = is_bull_A_plus or isBullPinchOB or isBullSweepMSS or isBullSmcOB or isBullSqueeze or (allow_pa_agent_lbl and bull_flag_bo)
+bool is_bear_vip = is_bear_A_plus or isBearPinchOB or isBearSweepMSS or isBearSmcOB or isBearSqueeze or (allow_pa_agent_lbl and bear_flag_bo)
+
+[bullText, bullTip] = f_build_label_text(bull_short, bull_full, is_bull_A_plus and not bull_is_climax_warn, i_maxTagsPerBar, '🟢 多头信号', tip_ctx)
+[bearText, bearTip] = f_build_label_text(bear_short, bear_full, is_bear_A_plus and not bear_is_climax_warn, i_maxTagsPerBar, '🔴 空头信号', tip_ctx)
+
+var int last_bull_lbl_bar = -1000
+var int bull_tier         = 0
+var int last_bear_lbl_bar = -1000
+var int bear_tier         = 0
+
+bool draw_bull = bullText != '' and (is_bull_vip or bull_is_climax_warn or (bar_index - last_bull_lbl_bar) > i_minSameSideGap)
+bool draw_bear = bearText != '' and (is_bear_vip or bear_is_climax_warn or (bar_index - last_bear_lbl_bar) > i_minSameSideGap)
+
+float lbl_unit = math.min(atr, math.max(ta.sma(hl_range, 5), syminfo.mintick))
+
+if draw_bull
+    bull_tier := i_antiOverlap and (bar_index - last_bull_lbl_bar) <= 3 ? (bull_tier == 0 ? 1 : 0) : 0
+    last_bull_lbl_bar := bar_index
+
+    color  bg_b   = bull_is_climax_warn ? color.new(#FFB300, 48) : is_bull_A_plus ? color.new(#FFD700, 22) : is_bull_vip ? color.new(#00BFA5, 42) : color.new(#00C853, 72)
+    color  tx_b   = is_text_only ? (bull_is_climax_warn ? #FFB300 : is_bull_A_plus ? #FFD700 : is_bull_vip ? #00E5FF : #69F0AE) : (is_bull_A_plus ? color.black : color.white)
+    bool   use_st = i_antiOverlap and bull_tier == 1
+    float  y_b    = use_st ? (low - lbl_unit * 0.42) : low
+    label.new(bar_index, y_b, bullText, yloc = use_st ? yloc.price : yloc.belowbar, color = is_text_only ? color.new(color.black, 100) : bg_b, textcolor = tx_b, style = is_text_only ? label.style_none : label.style_label_up, size = lbl_size_val, tooltip = bullTip)
+
+if draw_bear
+    bear_tier := i_antiOverlap and (bar_index - last_bear_lbl_bar) <= 3 ? (bear_tier == 0 ? 1 : 0) : 0
+    last_bear_lbl_bar := bar_index
+
+    color  bg_s   = bear_is_climax_warn ? color.new(#FFB300, 48) : is_bear_A_plus ? color.new(#FFD700, 22) : is_bear_vip ? color.new(#FF1744, 42) : color.new(#FF5252, 72)
+    color  tx_s   = is_text_only ? (bear_is_climax_warn ? #FFB300 : is_bear_A_plus ? #FFD700 : is_bear_vip ? #FF5252 : #FF8A80) : (is_bear_A_plus ? color.black : color.white)
+    bool   use_st = i_antiOverlap and bear_tier == 1
+    float  y_s    = use_st ? (high + lbl_unit * 0.42) : high
+    label.new(bar_index, y_s, bearText, yloc = use_st ? yloc.price : yloc.abovebar, color = is_text_only ? color.new(color.black, 100) : bg_s, textcolor = tx_s, style = is_text_only ? label.style_none : label.style_label_down, size = lbl_size_val, tooltip = bearTip)
+
+// =========================================================================
+// --- 全局绘图：4 条实盘均线 + PA_Agent H1/L1 突破参考位 ---
+// =========================================================================
+plot(i_showEmaFast ? emaFast : na, title = 'EMA 快线 (紫)',   color = color.new(#BA68C8, 10), linewidth = 2)
+plot(i_showEmaSlow ? emaSlow : na, title = 'EMA 慢线 (白)',   color = color.white,            linewidth = 3)
+plot(i_showMaFast  ? maFast  : na, title = 'MA 快线 (青)',    color = color.new(#00E5FF, 15), linewidth = 2)
+plot(i_showMaSlow  ? maSlow  : na, title = 'MA 慢线 (灰蓝)',  color = color.new(#90A4AE, 10), linewidth = 3)
+
+plot(i_showPA_Agent and i_paagent_showEntry and high1_count == 2 ? high1_price : na, color = color.new(color.green, 30), linewidth = 1, style = plot.style_linebr, title = 'High 1 突破位')
+plot(i_showPA_Agent and i_paagent_showEntry and low1_count == 2  ? low1_price  : na, color = color.new(color.red, 30),   linewidth = 1, style = plot.style_linebr, title = 'Low 1 跌破位')
+
+// =========================================================================
+// --- 右上角 SMC+PA 综合作战面板 ---
+// =========================================================================
+color c_header_bg = #281B8C
+color c_row_bg1   = #1E222D
+color c_row_bg2   = #252936
+color c_border    = #3A3F50
+color c_bull_txt  = #4CAF50
+color c_bear_txt  = #FF5252
+color c_warn_txt  = #FFB300
+color c_norm_txt  = #787B86
+
+var table dashboard = table.new(position.top_right, 4, 10, border_width = 1, border_color = c_border, frame_width = 1, frame_color = c_border)
+
+f_fill_mtf_row(_tbl, _row, _tf_name, _dir, _str, _warn, _sz) =>
+    color  _bg       = _row % 2 == 0 ? c_row_bg1 : c_row_bg2
+    string _dir_txt  = _dir == 1 ? '看涨 ▲' : '看跌 ▼'
+    color  _dir_col  = _dir == 1 ? c_bull_txt : c_bear_txt
+    string _str_txt  = _str == 1 ? '强' : '弱'
+    color  _str_col  = _str == 1 ? color.white : color.new(color.white, 30)
+    string _warn_txt = _warn == 1 ? '⚠️ 警告' : '正常'
+    color  _warn_col = _warn == 1 ? c_warn_txt : c_norm_txt
+
+    table.cell(_tbl, 0, _row, _tf_name,  text_color = color.white, bgcolor = _bg, text_size = _sz)
+    table.cell(_tbl, 1, _row, _dir_txt,  text_color = _dir_col,    bgcolor = _bg, text_size = _sz)
+    table.cell(_tbl, 2, _row, _str_txt,  text_color = _str_col,    bgcolor = _bg, text_size = _sz)
+    table.cell(_tbl, 3, _row, _warn_txt, text_color = _warn_col,   bgcolor = _bg, text_size = _sz)
+
+if barstate.islast and i_showDashboard
+    table.cell(dashboard, 0, 0, '周期',     text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 1, 0, '方向',     text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 2, 0, '强度',     text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 3, 0, '反转预警', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+
+    f_fill_mtf_row(dashboard, 1, '周线 (1W)',  w1_dir, w1_str, w1_warn, dash_size_val)
+    f_fill_mtf_row(dashboard, 2, '日线 (1D)',  d1_dir, d1_str, d1_warn, dash_size_val)
+    f_fill_mtf_row(dashboard, 3, '4小时 (4H)', h4_dir, h4_str, h4_warn, dash_size_val)
+    f_fill_mtf_row(dashboard, 4, '2小时 (2H)', h2_dir, h2_str, h2_warn, dash_size_val)
+    f_fill_mtf_row(dashboard, 5, '1小时 (1H)', h1_dir, h1_str, h1_warn, dash_size_val)
+
+    table.cell(dashboard, 0, 6, '当前通道', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 1, 6, channel_type, text_color = market_state == '多头趋势' ? c_bull_txt : market_state == '空头趋势' ? c_bear_txt : color.white, bgcolor = c_row_bg1, text_size = dash_size_val)
+    table.cell(dashboard, 2, 6, '市场状态', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 3, 6, market_state, text_color = color.white, bgcolor = c_row_bg1, text_size = dash_size_val)
+
+    string active_pa = bullText != '' ? bullText : bearText != '' ? bearText : '无信号'
+    color  pa_col    = bullText != '' ? c_bull_txt : bearText != '' ? c_bear_txt : c_norm_txt
+    table.cell(dashboard, 0, 7, 'PA 信号',  text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 1, 7, active_pa,  text_color = pa_col,      bgcolor = c_row_bg2,   text_size = dash_size_val)
+    table.cell(dashboard, 2, 7, '当前建议', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 3, 7, entry_suggestion, text_color = c_warn_txt, bgcolor = c_row_bg2, text_size = dash_size_val)
+
+    table.cell(dashboard, 0, 8, '均线结构', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 1, 8, ribbon_state, text_color = in_tight_squeeze ? c_warn_txt : is_l3_bull ? c_bull_txt : is_l3_bear ? c_bear_txt : color.white, bgcolor = c_row_bg1, text_size = dash_size_val)
+    table.cell(dashboard, 2, 8, '带宽(ATR)', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+    table.cell(dashboard, 3, 8, str.tostring(ribbon_width_atr, '#.##') + 'x', text_color = in_tight_squeeze ? c_warn_txt : color.white, bgcolor = c_row_bg1, text_size = dash_size_val)
+
+    if i_bkShowCycle
+        color  _cyc_col = is_bull_spike or (aid_dir == 1 and overlap_pct < 52) ? c_bull_txt : is_bear_spike or (aid_dir == -1 and overlap_pct < 52) ? c_bear_txt : c_warn_txt
+        string _aid_txt = str.tostring(overlap_pct, '#') + '% · ' + (aid_dir == 1 ? 'AIL多' : aid_dir == -1 ? 'AIS空' : '双向TR')
+        table.cell(dashboard, 0, 9, 'Brooks周期', text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+        table.cell(dashboard, 1, 9, bk_cycle,     text_color = _cyc_col,    bgcolor = c_row_bg2,   text_size = dash_size_val)
+        table.cell(dashboard, 2, 9, '重叠/AID',   text_color = color.white, bgcolor = c_header_bg, text_size = dash_size_val)
+        table.cell(dashboard, 3, 9, _aid_txt,     text_color = aid_dir == 0 or overlap_pct >= 52 ? c_warn_txt : _cyc_col, bgcolor = c_row_bg2, text_size = dash_size_val)
+
+// =========================================================================
+// --- 警报条件 (完全保留原有 5 项 + MAG 末端预警) ---
+// =========================================================================
+alertcondition(isBullPinchOB or isBearPinchOB, title = '🔥OB 贴线压缩外包', message = '{{ticker}} {{interval}} 触发 🔥OB 贴线压缩外包信号')
+alertcondition(isBullSweepMSS or isBearSweepMSS, title = '⚡Sweep+MSS 流动性扫荡破坏', message = '{{ticker}} {{interval}} 触发 ⚡Sweep+MSS 信号')
+alertcondition(isBullSmcOB or isBearSmcOB, title = '🧱SMC 机构订单块回踩', message = '{{ticker}} {{interval}} 触发 🧱SMC 机构订单块回踩信号')
+alertcondition(isBullSqueeze or isBearSqueeze, title = '🚀Squeeze 压缩释放突破', message = '{{ticker}} {{interval}} 触发 🚀Squeeze 压缩释放突破信号')
+alertcondition(is_bull_A_plus or is_bear_A_plus, title = '★A+ 放量关键位共振', message = '{{ticker}} {{interval}} 触发 ★A+ 高价值共振信号')
+alertcondition(is_bull_mag_gap or is_bear_mag_gap, title = '⚠️MAG 均线缺口末端预警', message = '{{ticker}} {{interval}} 触发 MAG 均线缺口，注意趋势末段或 MTR 反转')

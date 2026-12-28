@@ -3,17 +3,22 @@
 两套 TradingView Pine Script v6 指标，为加密与美股永续合约的价格行为交易而作。维护者：cash99696。
 [English](README.md) · 中文 · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Italiano](README.it.md) · [Polski](README.pl.md)
 
-## 1. 真理系统 V5.1（`truth-system-v5.1.pine`）
+## 🤝 向社区开放 — 一起把它做得更好
 
-主图叠加指标，融合三套框架：
+这个项目，不打算由一个人维护到底。无论你做交易、写代码、做测试还是做翻译，都非常欢迎你一起把它做得更好：优化逻辑、分享图表样本（失败样本同样宝贵）、带来回测记录、拓展工具箱、完善文档。我们在相互奉献、相互借鉴、相互学习中一起进步。
 
-- **Brooks 价格行为** — H/L 计数（H1/H2、L1/L2）、信号棒、2BR 两棒反转、ii 压缩、陷阱（Trap）形态
-- **SMC** — 带力量门槛的订单块（实体 ≥ 0.45 ATR、振幅 ≥ 0.8 ATR、收盘位于振幅 70% 以上）、扫荡 + MSS 结构破坏、挤压（Squeeze）识别
-- **VSA 量价** — 基于 RVOL 的 K 线变色（阈值 1.8）
+参与方式见 **[CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)**。
 
-其他：EMA 25/120/200（默认开）与 MA 25/120/200（默认关），每条线可独立开关；★A+ 形态分级；防高潮保护——价格偏离 EMA25 超过 1.8 ATR 时标记禁追。
 
-推荐配置：关掉 H1/DB 弱标签，只留强信号（Trap / 2BR / MSS / OB）。
+## 1. 真理系统 V5.5（`truth-system-v5.5.pine`，推荐）
+
+精简深度优化版主图叠加指标，融合三套框架。V5.1（`truth-system-v5.1.pine`）保留作对照与回滚。
+
+- **Brooks 价格行为** — 市场周期与 Always-In（深度高重叠震荡自动切换双向 TR）、H2/L2 与对称多/空旗形（PA_Agent）、Follow-Through 跟随失效标记、20 根 MA Gap Bar（MAG）趋势末段预警、按近 5 棒真实起爆脉冲测算的 Measured Move 目标位
+- **SMC** — Sweep + MSS（含单棒针底/针顶强拉反转）、带「先离开再回踩」与防深刺穿验证的机构订单块回踩、回补自动清除的 FVG 缺口
+- **VSA 量价** — 基于 RVOL 的 K 线变色（阈值 1.8）、异动刹车量标记
+
+其他：绘图均线（EMA 24/360、MA 16/200）与内部结构基准（EMA 24/120/200）解耦，1W/1D 短历史标的自动降级保护；Squeeze 与订单块强度改用 ATR(50) 长周期基准；★A+ 形态分级；偏离快线超过 1.8 ATR 标记禁追的防高潮保护；标签优先级、防重叠与冷却控制，保持图面清爽。
 
 ## 2. HA 极值大底雷达 v1.4（`ha-extreme-radar-v1.4.pine`）
 

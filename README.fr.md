@@ -4,17 +4,22 @@ Deux indicateurs TradingView en Pine Script v6, conçus pour le trading en price
 
 [English](README.md) · [中文](README.zh-CN.md) · [Deutsch](README.de.md) · Français · [Español](README.es.md) · [Italiano](README.it.md) · [Polski](README.pl.md)
 
-## 1. Truth System V5.1 (`truth-system-v5.1.pine`)
+## 🤝 Ouvert à la communauté — construisons-le ensemble
 
-Superposition sur le graphique principal fusionnant trois approches :
+Ce projet n'a pas vocation à être maintenu par une seule personne. Que vous tradiez, codiez, testiez ou traduisiez, vous êtes chaleureusement invité à améliorer ces indicateurs : affiner la logique, partager des exemples de graphiques (échecs inclus), apporter des notes de backtest, enrichir la boîte à outils ou améliorer la documentation. Nous apprenons en contribuant, en nous inspirant les uns des autres et en partageant nos expériences ouvertement.
 
-- **Price action de Brooks** — comptage H/L (H1/H2, L1/L2), barres de signal, 2BR (retournement en deux barres), configurations ii, setups de piège (trap)
-- **SMC** — order blocks avec filtre de force (corps ≥ 0,45 ATR, amplitude ≥ 0,8 ATR, clôture ≥ 70 % de l'amplitude), sweep + MSS (market structure shift), détection de squeeze
-- **VSA** — analyse volume-amplitude, coloration des bougies selon le RVOL (seuil 1,8)
+Voir **[CONTRIBUTING.md](CONTRIBUTING.md)** pour participer.
 
-Extras : EMA 25/120/200 (activées par défaut) et MA 25/120/200 (désactivées par défaut), chaque ligne activable individuellement ; classement ★A+ des setups ; garde anti-climax qui signale les entrées lorsque le prix s'écarte de plus de 1,8 ATR de l'EMA25.
 
-Configuration recommandée : désactiver les labels faibles H1/DB et ne garder que les signaux forts (Trap / 2BR / MSS / OB).
+## 1. Truth System V5.5 (`truth-system-v5.5.pine`, recommandé)
+
+Superposition épurée et profondément optimisée sur le graphique principal, fusionnant trois approches. La V5.1 (`truth-system-v5.1.pine`) est conservée pour comparaison et retour arrière.
+
+- **Price action de Brooks** — cycle de marché et Always-In (les ranges à fort chevauchement basculent automatiquement en TR bidirectionnel), H2/L2 et drapeaux haussiers/baissiers symétriques (PA_Agent), marques d'échec de Follow-Through, MA Gap Bar (MAG) 20 barres en alerte de fin de tendance, objectifs Measured Move calculés sur la vraie jambe d'impulsion de 5 barres
+- **SMC** — Sweep + MSS (y compris les forts retournements en une barre à mèche), retests d'order blocks institutionnels avec validation « partir d'abord, retester ensuite » et anti-perforation profonde, zones FVG effacées automatiquement une fois comblées
+- **VSA** — analyse volume-amplitude, coloration des bougies selon le RVOL (seuil 1,8), marques de volume d'arrêt
+
+Extras : moyennes affichées (EMA 24/360, MA 16/200) découplées de la base structurelle interne (EMA 24/120/200) avec repli pour les symboles 1W/1D à historique court ; force du Squeeze et des order blocks mesurée sur une base longue ATR(50) ; classement ★A+ des setups ; garde anti-climax au-delà de 1,8 ATR de la ligne rapide ; priorité des labels, anti-chevauchement et cooldown pour un graphique lisible.
 
 ## 2. HA Extreme Radar v1.4 (`ha-extreme-radar-v1.4.pine`)
 
